@@ -126,21 +126,31 @@ def verify_saved_pin(path, observed):
         raise GuardError("发现新增或变化的 IPv6 出口。请核实节点，确需重新登记时使用 ResetExit。")
 
 
-def confirm_pin(path, observed):
-    prompted = False
-    if not path.exists():
-        prompted = True
-        addresses = " / ".join(dict.fromkeys(ip for ip in observed if ip))
-        note = "" if observed[2] else " IPv6 未核验。"
-        if not dialog(f"本次通过代理测到的出口为 {addresses}。{note}请核对这是你信任的出口。保存到本机并继续吗？", True):
-            raise GuardError("未确认可信出口。")
-        path.parent.mkdir(exist_ok=True, parents=True)
-        try:
-            with path.open("x", encoding="utf-8") as stream:
-                json.dump(observed, stream)
-        except FileExistsError:
-            pass  # Concurrent enrollment must agree with the other writer.
+def ask_to_enroll(observed, title="Chrome 出口保护"):
+    addresses = " / ".join(dict.fromkeys(ip for ip in observed if ip))
+    note = "" if observed[2] else " IPv6 未核验。"
+    if not dialog(f"本次通过代理测到的出口为 {addresses}。{note}请核对这是你信任的出口。保存到本机吗？",
+                  True, title):
+        raise GuardError("未确认可信出口。")
+
+
+def save_pin(path, observed):
+    path.parent.mkdir(exist_ok=True, parents=True)
+    try:
+        with path.open("x", encoding="utf-8") as stream:
+            json.dump(observed, stream)
+    except FileExistsError:
+        pass  # Concurrent enrollment must agree with the other writer.
     verify_saved_pin(path, observed)
+
+
+def confirm_pin(path, observed):
+    prompted = not path.exists()
+    if prompted:
+        ask_to_enroll(observed)
+        save_pin(path, observed)
+    else:
+        verify_saved_pin(path, observed)
     return prompted
 
 
@@ -247,7 +257,7 @@ async def watch(gate, key, sample, expected, interval, ttl):
         gate.block("无法核实代理路径或出口。")
 
 
-async def run_session(upstream, controller, require_ipv6=False, check_only=False, desktop=None):
+async def run_session(upstream, controller, require_ipv6=False, check_only=False, desktop=None, enroll=False):
     if desktop is None:
         check_egress_policy()
     else:
@@ -270,10 +280,24 @@ async def run_session(upstream, controller, require_ipv6=False, check_only=False
     coverage = "独立 IPv6 已测得。" if v6 else "独立 IPv6 未核验，特定网站可能仍有 IPv6 出口。"
     print(f"IPv4 已测得；双栈接口本次返回 IPv{family}；{coverage}", flush=True)
     check_families(baseline, v6, require_ipv6)
+    if enroll:
+        if pin.exists():
+            verify_saved_pin(pin, observed)
+            print("已测得的出口与本机登记一致。", flush=True)
+            return
+        await asyncio.to_thread(ask_to_enroll, observed, "Claude 桌面版出口登记")
+        desktop.check_client()
+        if await route() != selection or await asyncio.gather(ips(), ipv6()) != [baseline, v6] or await route() != selection:
+            raise GuardError("确认期间代理路径或出口已变，未登记地址。")
+        desktop.check_client()
+        save_pin(pin, observed)
+        print("已在本机登记可信出口。", flush=True)
+        return
     if desktop is not None:
         if not pin.is_file():
-            raise GuardError("尚无已确认的出口。请先在网页保护入口登记可信出口。")
-        verify_saved_pin(pin, observed)
+            raise GuardError("尚无已确认的出口。请先运行 desktop-guard.ps1 -Mode EnrollExit。")
+        if not check_only:
+            verify_saved_pin(pin, observed)
     if check_only:
         if pin.exists():
             verify_saved_pin(pin, observed)
@@ -347,15 +371,17 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--upstream", required=True, type=int)
     parser.add_argument("--controller", required=True, type=int)
-    parser.add_argument("--check", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true")
+    mode.add_argument("--test-desktop-relay", action="store_true")
+    mode.add_argument("--enroll-desktop-exit", action="store_true")
     parser.add_argument("--require-ipv6", action="store_true")
     parser.add_argument("--desktop", metavar="APP_DIRECTORY")
     parser.add_argument("--client-pid", type=int)
     parser.add_argument("--worker-pid", type=int)
-    parser.add_argument("--test-desktop-relay", action="store_true")
     args = parser.parse_args()
-    if args.test_desktop_relay and not args.desktop:
-        parser.error("--test-desktop-relay requires --desktop")
+    if (args.test_desktop_relay or args.enroll_desktop_exit) and not args.desktop:
+        parser.error("This mode requires --desktop")
     try:
         if args.desktop:
             from desktop_guard import DesktopSession
@@ -363,12 +389,13 @@ def main():
                 raise GuardError("桌面版守护缺少已核验的 SakuraCat 进程。")
             with DesktopSession(ROOT, args.desktop, args.client_pid, args.worker_pid, args.upstream, args.controller,
                                 args.test_desktop_relay) as desktop:
-                asyncio.run(run_session(args.upstream, args.controller, args.require_ipv6, args.check, desktop))
+                asyncio.run(run_session(args.upstream, args.controller, args.require_ipv6, args.check, desktop,
+                                        enroll=args.enroll_desktop_exit))
         else:
             asyncio.run(run_session(args.upstream, args.controller, args.require_ipv6, args.check))
     except (Exception, KeyboardInterrupt) as exc:
         reason = str(exc) if isinstance(exc, GuardError) else "出口核验未完成或守护程序已停止。"
-        if args.check or args.test_desktop_relay:
+        if args.check or args.test_desktop_relay or args.enroll_desktop_exit:
             print(reason, file=sys.stderr)
             return 1
         dialog(reason, title="Claude 桌面版断线保护" if args.desktop else "Chrome 出口保护")

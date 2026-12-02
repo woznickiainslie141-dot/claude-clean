@@ -33,6 +33,37 @@ try {
     }
     Test-ListenerOwnership
 
+    function Test-ControllerSelection {
+        function Get-NetTCPConnection {
+            param($State,$OwningProcess)
+            if ($OwningProcess -ne 98) { throw 'Unexpected worker.' }
+            [pscustomobject]@{LocalAddress='127.0.0.1'; LocalPort=7890}
+            [pscustomobject]@{LocalAddress='0.0.0.0'; LocalPort=8500}
+            [pscustomobject]@{LocalAddress='127.0.0.1'; LocalPort=9100}
+            if ($multiple) { [pscustomobject]@{LocalAddress='127.0.0.1'; LocalPort=9200} }
+        }
+        $multiple = $false
+        $empty = [pscustomobject]@{}
+        if ((Resolve-SakuraControllerPort 98 7890 $empty) -ne 9100) { throw 'Single controller not selected.' }
+        $multiple = $true
+        $cases = @(
+            @{config=$empty; accepts=$false},
+            @{config=[pscustomobject]@{sakuracat_controller_port=9200}; accepts=$true},
+            @{config=[pscustomobject]@{sakuracat_controller_port=7890}; accepts=$false},
+            @{config=[pscustomobject]@{sakuracat_controller_port=8500}; accepts=$false},
+            @{config=[pscustomobject]@{sakuracat_controller_port='9200'}; accepts=$false}
+        )
+        foreach ($case in $cases) {
+            $result = $null
+            try { $result = Resolve-SakuraControllerPort 98 7890 $case.config } catch {}
+            if (($case.accepts -and $result -ne 9200) -or (-not $case.accepts -and $null -ne $result)) {
+                throw 'Wrong controller selection result.'
+            }
+        }
+        Write-Host 'Automatic and configured controller selection OK'
+    }
+    Test-ControllerSelection
+
     function Test-ExistingBrowser {
         . (Join-Path (Split-Path -Parent $source) 'web-guard.ps1')
         $target = 'C:\Fixture\chrome.exe'

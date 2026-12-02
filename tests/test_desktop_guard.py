@@ -16,10 +16,10 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
         original = {"HTTP_PROXY": "old", "NO_PROXY": "*", "PRESERVE": "yes"}
         args, child = desktop_guard.launch_options(12345, original)
         self.assertIn("--proxy-server=http://127.0.0.1:12345", args)
-        self.assertTrue(any("--host-resolver-rules=MAP * ~NOTFOUND" in flag for flag in args))
+        self.assertFalse(any(flag.startswith("--host-resolver-rules") for flag in args))
         self.assertIn("--disable-quic", args)
         self.assertEqual(original["NO_PROXY"], "*")
-        self.assertEqual(child["NO_PROXY"], "")
+        self.assertEqual(child["NO_PROXY"], "127.0.0.1,localhost")
         self.assertEqual(child["HTTPS_PROXY"], "http://127.0.0.1:12345")
         self.assertEqual(child["PRESERVE"], "yes")
 
@@ -41,6 +41,29 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaises(guard.GuardError):
                         await guard.run_session(1, 2, check_only=check, desktop=desktop)
             desktop.run.assert_not_called()
+
+    async def test_enrollment_requires_confirmation_and_rechecks_before_writing(self):
+        baseline = ("192.0.2.4",) * 2
+        desktop = Mock()
+        for decision, second, saved in ((False, baseline, False), (True, ("192.0.2.5",) * 2, False),
+                                        (True, baseline, True)):
+            with self.subTest(decision=decision, second=second), tempfile.TemporaryDirectory() as folder, \
+                 patch.object(guard, "ROOT", Path(folder)), \
+                 patch.object(guard, "route_at", return_value=(("fixed",), "trojan")), \
+                 patch.object(guard, "observed_ips", AsyncMock(side_effect=[baseline, second])), \
+                 patch.object(guard, "observed_ipv6", AsyncMock(return_value=None)), \
+                 patch.object(guard, "dialog", return_value=decision) as prompt, \
+                 patch.object(asyncio, "start_server", side_effect=AssertionError), patch("builtins.print"):
+                pin = Path(folder) / "state" / "web-exit.json"
+                if saved:
+                    await guard.run_session(1, 2, desktop=desktop, enroll=True)
+                    self.assertEqual(json.loads(pin.read_text(encoding="utf-8")), [*baseline, None])
+                else:
+                    with self.assertRaises(guard.GuardError):
+                        await guard.run_session(1, 2, desktop=desktop, enroll=True)
+                    self.assertFalse(pin.exists())
+                prompt.assert_called_once()
+        desktop.run.assert_not_called()
 
     @unittest.skipUnless(sys.platform == "win32", "uses Windows exclusive socket binding")
     async def test_desktop_incidents_cut_only_its_relay(self):

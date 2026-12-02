@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 [CmdletBinding()]
 param(
-    [ValidateSet('Open','Status','CheckExit','TestRelay','Install','Remove','Lease')][string]$Mode = 'Open',
+    [ValidateSet('Open','Status','CheckExit','EnrollExit','ResetExit','TestRelay','Install','Remove','Lease')][string]$Mode = 'Open',
     [ValidateRange(0,65535)][int]$Port = 0, [int]$RelayPid = 0,
     [string]$Token, [string]$ExpectedApp
 )
@@ -38,8 +38,20 @@ function Invoke-DesktopRules([string]$action, [string]$dir) {
     if ($child.ExitCode -ne 0) { throw "Windows 网络规则操作失败（$($child.ExitCode)）。桌面入口已停止。" }
 }
 try {
+    if ($operation -eq 'ResetExit') {
+        if (Get-Process -Name Claude,chrome -ErrorAction SilentlyContinue) {
+            throw '请先保存工作并完全退出桌面版和 Chrome。两个入口共用本机出口登记。'
+        }
+        $pin = Join-Path $PSScriptRoot 'state\web-exit.json'
+        if ((Test-Path -LiteralPath $pin) -and (Confirm-WebAction '忘记桌面版和 Chrome 共用的可信出口？然后可用 EnrollExit 核对并登记新地址。')) {
+            Remove-Item -LiteralPath $pin
+        }
+        return
+    }
     $helper = Join-Path $PSScriptRoot 'desktop-wfp.exe'
-    if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) { throw '缺少 Windows 网络保护组件，请先运行 build-desktop-guard.bat。' }
+    if ($operation -notin @('CheckExit','EnrollExit') -and -not (Test-Path -LiteralPath $helper -PathType Leaf)) {
+        throw '缺少 Windows 网络保护组件。请下载仓库 Actions 的 Windows x64 组件，或运行 build-desktop-guard.bat。'
+    }
     if ($operation -eq 'Remove') {
         if (Get-Process -Name Claude -ErrorAction SilentlyContinue) { throw '请先保存工作并完全退出桌面版。' }
         Invoke-DesktopRules 'remove' ''
@@ -52,12 +64,16 @@ try {
         if ($LASTEXITCODE -ne 0) { throw '未核验桌面版独立断线保护，请运行 Install。' }
         return
     }
-    if ($operation -ne 'CheckExit' -and (Get-Process -Name Claude -ErrorAction SilentlyContinue)) {
+    if ($operation -notin @('CheckExit','EnrollExit') -and (Get-Process -Name Claude -ErrorAction SilentlyContinue)) {
         throw '请先保存工作并完全退出桌面版（包括通知区），再使用此入口。'
     }
     if ($operation -eq 'Install') { Invoke-DesktopRules 'install' $app; return }
     if ($operation -in @('Open','TestRelay')) { Assert-OrdinarySession }
-    $cfg = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'config.json') | ConvertFrom-Json
+    $config = Join-Path $PSScriptRoot 'config.json'
+    if (-not (Test-Path -LiteralPath $config -PathType Leaf)) {
+        throw '缺少 config.json。请将 config.example.json 复制为 config.json，再填写自己的本机代理端口。'
+    }
+    $cfg = Get-Content -Raw -Encoding UTF8 -LiteralPath $config | ConvertFrom-Json
     if ([string]$cfg.proxy -notmatch '^http://127\.0\.0\.1:([0-9]{1,5})/?$') { throw '需要 SakuraCat 的本机 HTTP 代理。' }
     $upstream = [int]$Matches[1]
     if ($upstream -lt 1 -or $upstream -gt 65535 -or -not (Test-ClientReady $upstream)) {
@@ -68,16 +84,15 @@ try {
     $workers = @(Get-NetTCPConnection -LocalPort $upstream -State Listen |
         Where-Object LocalAddress -in @('127.0.0.1','0.0.0.0','::','::ffff:127.0.0.1') | Select-Object -ExpandProperty OwningProcess -Unique)
     if (-not $clients.Count -or $workers.Count -ne 1) { throw 'SakuraCat 进程身份不明确。' }
-    $controller = @(Get-NetTCPConnection -State Listen -OwningProcess $workers[0] |
-        Where-Object { $_.LocalAddress -eq '127.0.0.1' -and $_.LocalPort -ne $upstream })
-    if ($controller.Count -ne 1) { throw '无法唯一识别 SakuraCat 的控制端口。' }
+    $controller = Resolve-SakuraControllerPort $workers[0] $upstream $cfg
     $python = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
     if (-not (Test-Path -LiteralPath $python)) { $python = (Get-Command python.exe -ErrorAction Stop).Source }
-    $options = @('--upstream', $upstream, '--controller', $controller[0].LocalPort, '--desktop', $app,
+    $options = @('--upstream', $upstream, '--controller', $controller, '--desktop', $app,
                  '--client-pid', $clients[0].Id, '--worker-pid', $workers[0])
     if ($cfg.PSObject.Properties['web_require_ipv6'] -and $cfg.web_require_ipv6 -isnot [bool]) { throw 'IPv6 配置无效。' }
     if ($cfg.web_require_ipv6) { $options += '--require-ipv6' }
     if ($operation -eq 'CheckExit') { $options += '--check' }
+    elseif ($operation -eq 'EnrollExit') { $options += '--enroll-desktop-exit' }
     elseif ($operation -eq 'TestRelay') { $options += '--test-desktop-relay' }
     else {
         Write-Host '请保持此窗口开启。Windows 会询问是否临时放行本次桌面版专用端口。'

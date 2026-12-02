@@ -8,20 +8,25 @@ Windows 上的独立浏览器启动器、HTTP / SOCKS5 代理中继，以及可�
 
 ## Windows 桌面版断线保护
 
-桌面版有自己的保护入口和转发端口。它沿用网页入口在本机登记的可信出口。适用于 Windows x64、Python 3.10+ 和官方 Claude MSIX 安装包。先在 SakuraCat 全局模式下选择固定节点。首次使用需已有可信出口记录，桌面入口不会自动登记新地址。
+桌面版有自己的保护入口和转发端口。支持 Windows x64、Python 3.10+、官方 Claude MSIX 安装包和使用全局固定节点的 SakuraCat。其他系统、代理客户端、自动选路和不同包身份需要单独适配。
 
-1. 将本项目从源码构建的 `desktop-wfp.exe` 放在 `desktop-guard.ps1` 旁边。可以下载本仓库成功的 Windows Actions 运行中的 `desktop-guard-windows-x64` 附件并解压，或在装有 Visual Studio C++ Build Tools 和 Windows SDK 的机器上运行 `build-desktop-guard.bat`。
-2. 保存工作，完全退出桌面版。从普通 PowerShell 运行 `.\desktop-guard.ps1 -Mode Install`。Windows 会请求管理员权限，以便给安装包身份和包内的可执行程序添加持久出站拦截。此后，通过原来的开始菜单图标打开，桌面版通常会处于离线状态。
-3. 日常运行 `.\desktop-guard.ps1 -Mode Open` 并保留守护窗口。核验通过后，Windows 每次会弹出一次管理员确认，只为本次会话放行一个专用本机 TCP 端口。桌面程序本身以普通用户权限运行。包更新后会重新核对可执行文件。
+1. 把 `config.example.json` 复制为 `config.json`。将 `proxy` 的端口改为 SakuraCat 实际监听的 HTTP 代理端口。当前实现需要可在 `127.0.0.1` 读取的本机控制接口。默认识别唯一候选端口，有多个时在 `sakuracat_controller_port` 填写实际控制端口。配置的两个端口必须归同一个 SakuraCat 代理进程。
+2. 在项目目录用普通 PowerShell 运行 `.\desktop-guard.ps1 -Mode EnrollExit`。核对弹窗里的地址，确认后才在本机保存。登记与 Chrome 保护入口共用，已登记的出口会直接核对。此步骤只经代理查询 ipify，无需启动 Claude 或 Chrome，也无需管理员权限。
+3. 将 `desktop-wfp.exe` 放在 `desktop-guard.ps1` 旁边。在 [GitHub Actions](https://github.com/woznickiainslie141-dot/claude-clean/actions/workflows/tests.yml) 选择与下载源码同一提交的成功构建，下载并解压 `desktop-guard-windows-x64`，或用 Visual Studio C++ Build Tools 和 Windows SDK 运行 `build-desktop-guard.bat` 自行构建。
+4. 完全退出桌面版，运行 `.\desktop-guard.ps1 -Mode Install`，确认 Windows 管理员提示以安装持久出站拦截。此后，从开始菜单原图标打开时桌面版默认离线。
+5. 日常运行 `.\desktop-guard.ps1 -Mode Open` 并保留守护窗口。核验通过后，Windows 每次会弹出一次管理员确认，只为本次会话放行一个专用本机 TCP 端口。桌面程序本身以普通用户权限运行。安装包更新后会重新核对程序路径。
 
 守护检查客户端进程、代理与控制端口的归属、固定节点和出口。检测到直连、掉线、出口变化或核验超时时，关闭现有转发、拒绝新连接并弹窗，应用窗口可以保留。守护进程或临时授权进程退出后，Windows 会收回端口例外。恢复后需完全退出桌面版并重新通过保护入口启动。两次采样之间可能已有请求发出；不同目的地也可能由远端代理分配不同出口。
 
-桌面版网络规则拦截受管程序直接发出的 IPv4、IPv6 和 UDP 请求，包括直接向 DNS 服务器或其他本机代理连接。Electron 的网页请求使用显式 HTTP 代理，将域名交给代理解析，并限制本机域名解析、QUIC 和未代理的 WebRTC UDP。规则按安装包和程序身份生效。Windows 共享 DNS 服务替程序查询、SakuraCat 上游怎样解析、独立虚拟机、外部浏览器和包外工具的流量不在这个保证内。需要这些能力处理本地文件时，请按实际使用的工具另行界定权限。
+桌面版网络规则拦截受管程序直接发出的 IPv4、IPv6 和 UDP 请求，包括直接向 DNS 服务器或其他本机代理连接。Electron 的网页请求通过显式 HTTP 代理，由代理解析域名。启动参数禁用 DNS 预取和 QUIC，并限制未代理的 WebRTC UDP。Windows 共享 DNS 服务代查、SakuraCat 上游解析、独立虚拟机和包外工具各有自己的联网路径。
+
+出口记录保存在本机 `state/web-exit.json`，配置和运行状态都排除在版本管理外。出口探测经 SakuraCat 访问 ipify，检测站会看到该次代理请求的出口 IP。提交问题时可提供 Windows、Python 和代理客户端的版本及错误提示，请隐去账号、IP、订阅地址和本机路径。
 
 | 操作 | PowerShell 命令 |
 | --- | --- |
 | 查看持久规则及当前有无临时放行 | `.\desktop-guard.ps1 -Mode Status` |
 | 只经 SakuraCat 核对登记出口 | `.\desktop-guard.ps1 -Mode CheckExit` |
+| 主动更换可信出口时，先退出桌面版和 Chrome，再清除登记并重新确认 | 依次运行 `.\desktop-guard.ps1 -Mode ResetExit` 和 `.\desktop-guard.ps1 -Mode EnrollExit` |
 | 不打开桌面版，用中立检测站核验一次专用转发并收回授权 | `.\desktop-guard.ps1 -Mode TestRelay` |
 | 完全退出桌面版后，移除本项目的桌面规则 | `.\desktop-guard.ps1 -Mode Remove` |
 

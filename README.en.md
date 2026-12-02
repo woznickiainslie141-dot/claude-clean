@@ -10,15 +10,21 @@ A Windows isolated-browser launcher and local HTTP/SOCKS5 relay, with optional r
 
 ### Windows desktop application
 
-The desktop guard supports the official x64 Claude MSIX package on Windows and requires Python 3.10+. It uses the trusted exit previously enrolled by the web monitor. Select a fixed remote node in SakuraCat global mode. Place `desktop-wfp.exe` beside `desktop-guard.ps1`. Extract the `desktop-guard-windows-x64` artifact from a successful Windows Actions run or build it with `build-desktop-guard.bat` using Visual Studio C++ Build Tools and a Windows SDK.
+The desktop guard supports Windows x64, Python 3.10+, the official Claude MSIX package and a fixed remote node in SakuraCat global mode. Other platforms, package identities and proxy clients need their own integration.
+
+1. Copy `config.example.json` to `config.json` and set `proxy` to your SakuraCat loopback HTTP proxy port. The guard needs a controller API it can read on `127.0.0.1`. With several loopback listeners, set `sakuracat_controller_port` to the actual controller port. Both ports must belong to the same SakuraCat worker. Leave the controller setting at `null` for single-candidate discovery.
+2. From ordinary PowerShell, run `.\desktop-guard.ps1 -Mode EnrollExit`. Confirm the expected exit when prompted. This uses the same local record as the Chrome guard. Enrollment requires neither app to be running and needs no administrator rights.
+3. Place `desktop-wfp.exe` beside `desktop-guard.ps1`. Extract `desktop-guard-windows-x64` from a successful [Actions build](https://github.com/woznickiainslie141-dot/claude-clean/actions/workflows/tests.yml) for the same commit as your source, or run `build-desktop-guard.bat` with Visual Studio C++ Build Tools and a Windows SDK.
 
 Fully quit the desktop app and run `.\desktop-guard.ps1 -Mode Install` from ordinary PowerShell. Its persistent Windows Filtering Platform rules block outbound connections for the package identity and packaged executables. Launch with `-Mode Open` and keep the guard window open. Each session needs one UAC confirmation for a temporary exception to its dedicated loopback TCP relay. The desktop app runs without elevation. Launching normally from the Start menu leaves it offline while the default block is installed.
 
 The relay checks the client, listener ownership, route and saved IPs. A failed check drops active tunnels, refuses new connections and alerts the user. Losing the relay or permit process revokes the exception. Quit the app and reopen from the guarded launcher after recovery. Sampling and destination-specific upstream routing limit what exit checks can establish.
 
-Explicit proxy and resolver settings keep ordinary Electron web name resolution on the proxy path. The app filters block direct IPv4, IPv6, UDP, TCP/UDP DNS and alternate local proxies. Shared Windows DNS services, the proxy's own DNS, VM guests, external browsers and separately installed tools have other network identities. The desktop rules do not isolate their traffic or control access to local files.
+Electron sends web destination names to the explicit proxy and starts with DNS prefetch and QUIC disabled and non-proxied WebRTC UDP restricted. The app filters block direct IPv4, IPv6, UDP, TCP/UDP DNS and alternate local proxies. Shared Windows DNS services, the proxy's own DNS, VM guests and external tools have separate network paths.
 
-Use `-Mode Status` to check the rules, `-Mode CheckExit` to measure the proxy exit, `-Mode TestRelay` to exercise a temporary relay using ipify without starting the desktop app, or `-Mode Remove` to remove only the desktop policy after quitting it.
+Use `-Mode Status` to check the rules, `-Mode CheckExit` to compare the observed exit against the local record, `-Mode TestRelay` to exercise a temporary relay, or `-Mode Remove` to remove the desktop policy after quitting it. To deliberately enroll a different exit, quit the desktop app and Chrome, then run `-Mode ResetExit` and `-Mode EnrollExit`.
+
+The config and exit record in `state/web-exit.json` stay in local, Git-ignored files. Exit checks contact ipify through the configured proxy, so the probe sees that request's public IP. When reporting an issue, share versions and the error message with account details, addresses, subscription URLs and local paths removed.
 
 ### Native Chrome
 

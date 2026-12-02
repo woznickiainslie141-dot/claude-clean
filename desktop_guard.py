@@ -18,10 +18,22 @@ def launch_options(port, environ):
     env = dict(environ)
     for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "GRPC_PROXY"):
         env[name] = proxy
-    env.update(NO_PROXY="", NO_GRPC_PROXY="", NODE_USE_ENV_PROXY="1")
-    args = [f"--proxy-server={proxy}", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
-            "--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--dns-prefetch-disable"]
+    # Local application requests must stay out of the upstream proxy.
+    # WFP still denies every direct socket except the exact relay address and port.
+    env.update(NO_PROXY="127.0.0.1,localhost", NO_GRPC_PROXY="127.0.0.1,localhost", NODE_USE_ENV_PROXY="1")
+    # Some desktop builds reject Chromium's --host-resolver-rules at startup.
+    args = [f"--proxy-server={proxy}", "--disable-quic",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--dns-prefetch-disable"]
     return args, env
+
+
+class ProcessEntry(ctypes.Structure):
+    _fields_ = [
+        ("size", wintypes.DWORD), ("usage", wintypes.DWORD), ("pid", wintypes.DWORD),
+        ("heap", ctypes.c_size_t), ("module", wintypes.DWORD), ("threads", wintypes.DWORD),
+        ("parent", wintypes.DWORD), ("priority", wintypes.LONG), ("flags", wintypes.DWORD),
+        ("executable", wintypes.WCHAR * 260),
+    ]
 
 
 class DesktopSession:
@@ -36,6 +48,10 @@ class DesktopSession:
             ("CreateFileW", H, [wintypes.LPCWSTR, D, D, ctypes.c_void_p, D, D, H]),
             ("DeviceIoControl", B, [H, D, ctypes.c_void_p, D, ctypes.c_void_p, D,
                                     ctypes.POINTER(D), ctypes.c_void_p]),
+            ("CreateToolhelp32Snapshot", H, [D, D]),
+            ("Process32FirstW", B, [H, ctypes.POINTER(ProcessEntry)]),
+            ("Process32NextW", B, [H, ctypes.POINTER(ProcessEntry)]),
+            ("ProcessIdToSessionId", B, [D, ctypes.POINTER(D)]),
         ):
             fn = getattr(self.k, name)
             fn.restype, fn.argtypes = result, args
@@ -45,6 +61,9 @@ class DesktopSession:
         self.tcp_table = ctypes.WinDLL("iphlpapi").GetExtendedTcpTable
         self.tcp_table.argtypes = [ctypes.c_void_p, ctypes.POINTER(D), B, D, D, D]
         self.tcp_table.restype = D
+        self.session = D()
+        if not self.k.ProcessIdToSessionId(os.getpid(), ctypes.byref(self.session)):
+            raise GuardError("无法识别当前 Windows 会话。")
         self.handles = ExitStack()
 
     def registered_launcher(self):
@@ -113,6 +132,25 @@ class DesktopSession:
         if any(found != {self.worker_pid} for found in owners.values()):
             raise GuardError("SakuraCat 的代理或控制端口已退出或被其他进程接管。")
 
+    def desktop_is_running(self):
+        snapshot = self.k.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+        if snapshot == ctypes.c_void_p(-1).value:
+            raise GuardError("无法确认桌面版是否仍在运行。")
+        try:
+            entry = ProcessEntry(size=ctypes.sizeof(ProcessEntry))
+            found = self.k.Process32FirstW(snapshot, ctypes.byref(entry))
+            while found:
+                if entry.executable.casefold() == "claude.exe":
+                    session = wintypes.DWORD()
+                    if self.k.ProcessIdToSessionId(entry.pid, ctypes.byref(session)) and session.value == self.session.value:
+                        return True
+                found = self.k.Process32NextW(snapshot, ctypes.byref(entry))
+            if ctypes.get_last_error() != 18:  # ERROR_NO_MORE_FILES
+                raise GuardError("无法确认桌面版是否仍在运行。")
+            return False
+        finally:
+            self.k.CloseHandle(snapshot)
+
     async def run(self, gate, port, expected_ipv4):
         token = uuid.uuid4().hex
         with ExitStack() as events:
@@ -153,7 +191,12 @@ class DesktopSession:
                                                           cwd=Path(os.environ["SystemRoot"]) / "System32")
                 app_exit = asyncio.create_task(app.wait())
                 await asyncio.wait([app_exit, broker_exit, tripped], return_when=asyncio.FIRST_COMPLETED)
-                if broker_exit.done() and not app_exit.done():
+                if app_exit.done() and app_exit.result() == 0 and not broker_exit.done() and not gate.stopped.is_set():
+                    # An activation process can return before the actual desktop window has taken over.
+                    await asyncio.wait([broker_exit, tripped], timeout=0.5, return_when=asyncio.FIRST_COMPLETED)
+                    while not broker_exit.done() and not gate.stopped.is_set() and self.desktop_is_running():
+                        await asyncio.wait([broker_exit, tripped], timeout=1, return_when=asyncio.FIRST_COMPLETED)
+                if broker_exit.done() and not gate.stopped.is_set() and (not app_exit.done() or self.desktop_is_running()):
                     gate.block("Windows 专用连接授权已结束。")
                 if gate.stopped.is_set():
                     self.k.SetEvent(stop)

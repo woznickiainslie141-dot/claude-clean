@@ -82,23 +82,39 @@ function Get-ExistingGuard {
     }
 }
 
-function Start-ExitGuard([int]$port, [bool]$requireIPv6 = $false, [switch]$CheckOnly) {
+function Resolve-SakuraControllerPort([int]$workerPid, [int]$upstream, $cfg) {
+    $candidates = @(Get-NetTCPConnection -State Listen -OwningProcess $workerPid -ErrorAction SilentlyContinue |
+        Where-Object { $_.LocalAddress -eq '127.0.0.1' -and $_.LocalPort -ne $upstream } |
+        Select-Object -ExpandProperty LocalPort -Unique)
+    $setting = $cfg.PSObject.Properties['sakuracat_controller_port']
+    if ($setting -and $null -ne $setting.Value) {
+        $port = $setting.Value
+        if (($port -isnot [int] -and $port -isnot [long]) -or $port -lt 1 -or $port -gt 65535) {
+            throw 'config.json 的 sakuracat_controller_port 应为 1 到 65535 的整数，或 null 以自动识别。'
+        }
+        if ($port -notin $candidates) { throw '指定的控制端口须由同一 SakuraCat 代理进程在 127.0.0.1 上监听。' }
+        return [int]$port
+    }
+    if ($candidates.Count -eq 1) { return [int]$candidates[0] }
+    if (-not $candidates.Count) { throw 'SakuraCat 未在 127.0.0.1 上提供独立的控制端口。' }
+    throw 'SakuraCat 有多个本机监听端口。请在 config.json 的 sakuracat_controller_port 填写实际控制端口。'
+}
+
+function Start-ExitGuard([int]$port, [bool]$requireIPv6 = $false, [switch]$CheckOnly, $Config) {
     if (-not $CheckOnly -and (Get-Process -Name chrome -ErrorAction SilentlyContinue)) {
         throw '请保存工作、完全退出 Chrome（包括后台进程），再启动受出口保护的会话。'
     }
     $listener = @(Get-NetTCPConnection -LocalPort $port -State Listen | Where-Object { $_.LocalAddress -in @('127.0.0.1','0.0.0.0','::','::ffff:127.0.0.1') })
     $owners = @($listener.OwningProcess | Select-Object -Unique)
     if ($owners.Count -ne 1 -or -not (Test-SakuraListener $port)) { throw '无法核验 SakuraCat 代理进程。' }
-    $local = @(Get-NetTCPConnection -State Listen -OwningProcess $owners[0] |
-        Where-Object { $_.LocalAddress -eq '127.0.0.1' -and $_.LocalPort -ne $port })
-    if ($local.Count -ne 1) { throw '无法唯一识别 SakuraCat 的本机控制端口，已停止启动。' }
+    $controller = Resolve-SakuraControllerPort $owners[0] $port $Config
     $python = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
     if (-not (Test-Path -LiteralPath $python)) { $python = (Get-Command python.exe -ErrorAction Stop).Source }
     $options = @()
     if ($requireIPv6) { $options += '--require-ipv6' }
     if ($CheckOnly) { $options += '--check' }
     else { Write-Host '本窗口负责持续核验代理和出口。关闭窗口会中断受保护会话的代理连接。' }
-    & $python -B (Join-Path $PSScriptRoot 'exit_guard.py') --upstream $port --controller $local[0].LocalPort @options
+    & $python -B (Join-Path $PSScriptRoot 'exit_guard.py') --upstream $port --controller $controller @options
     if ($LASTEXITCODE -eq 20) { throw [System.OperationCanceledException]::new('出口保护已显示具体原因。') }
     if ($LASTEXITCODE -ne 0) { throw '出口检查未通过，请查看上方提示。' }
 }
@@ -135,7 +151,7 @@ function Invoke-CheckedLaunch {
     }
     if ($Mode -eq 'CheckExit') {
         if (-not (Test-ClientReady $port)) { throw 'SakuraCat 本机代理未就绪。' }
-        Start-ExitGuard $port ([bool]$requireIPv6) -CheckOnly
+        Start-ExitGuard $port ([bool]$requireIPv6) -CheckOnly -Config $cfg
         return
     }
 
@@ -165,7 +181,7 @@ function Invoke-CheckedLaunch {
     }
     & $guard -Mode Status
     if (-not (Test-ClientReady $port)) { throw '启动前 SakuraCat 或本机代理已停止。请检查客户端。' }
-    Start-ExitGuard $port ([bool]$requireIPv6)
+    Start-ExitGuard $port ([bool]$requireIPv6) -Config $cfg
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
