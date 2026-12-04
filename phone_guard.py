@@ -5,6 +5,7 @@ import asyncio
 import http.client
 import ipaddress
 import json
+from pathlib import Path
 import re
 import socket
 import ssl
@@ -14,9 +15,22 @@ import sys
 from exit_guard import GuardError, dialog, read_reply, selected_route
 
 
-VPN = "com.sakura.app"
 APP = "com.anthropic.claude"
 TITLE = "手机 USB 出口检查"
+ANDROID_CONFIG = Path(__file__).resolve().parent / "config.json"
+
+
+def android_proxy_settings(vpn_package=None, controller=None):
+    cfg = json.loads(ANDROID_CONFIG.read_text(encoding="utf-8-sig")) if ANDROID_CONFIG.is_file() else {}
+    if not isinstance(cfg, dict):
+        raise GuardError("config.json 应包含 JSON 对象。")
+    package = cfg.get("android_vpn_package") if vpn_package is None else vpn_package
+    port = cfg.get("android_controller_port") if controller is None else controller
+    if not isinstance(package, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", package):
+        raise GuardError("请在 config.json 的 android_vpn_package 填写手机 VPN 客户端的软件包名。")
+    if type(port) is not int or not 0 < port < 65536:
+        raise GuardError("请在 config.json 的 android_controller_port 填写手机本机控制端口（1–65535）。")
+    return package, port
 
 
 def adb(*args, data=None):
@@ -27,9 +41,10 @@ def adb(*args, data=None):
 
 
 class Phone:
-    def __init__(self, serial, controller):
+    def __init__(self, serial, controller=None, vpn_package=None):
         self.serial = serial
         self.controller = controller
+        self.vpn_package = vpn_package
         self.user = self.shell("am", "get-current-user")
         if not self.user.isdigit():
             raise GuardError("无法确认手机的当前用户。")
@@ -74,7 +89,7 @@ class Phone:
             raise GuardError("手机当前用户已切换。")
         def setting(key):
             return self.shell("settings", "--user", self.user, "get", "secure", key)
-        vpn_uid = self.uid(VPN)
+        vpn_uid = self.uid(self.vpn_package)
         app_uid = self.uid(APP)
         networks = self.shell("dumpsys", "connectivity").splitlines()
         owners = set()
@@ -90,8 +105,8 @@ class Phone:
             return match[1] if match else None
         shell_tun = interface("2000")
         return {
-            "当前 VPN 属于 SakuraCat": bool(vpn_uid and owners == {vpn_uid}),
-            "始终开启 SakuraCat VPN": setting("always_on_vpn_app") == VPN,
+            "当前 VPN 属于已配置的客户端": bool(vpn_uid and owners == {vpn_uid}),
+            "始终开启已配置的 VPN": setting("always_on_vpn_app") == self.vpn_package,
             "阻止未使用 VPN 的连接": setting("always_on_vpn_lockdown") == "1",
             "断线绕行名单为空": setting("always_on_vpn_lockdown_whitelist") in {"", "null"},
             "检测流量与目标应用的 IPv4 路由均进入同一 VPN": bool(shell_tun and shell_tun == interface(app_uid)),
@@ -146,24 +161,26 @@ async def monitor(phone, stop_app):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=("check", "settings", "watch", "watch-stop"), default="check", nargs="?")
-    parser.add_argument("--controller", default=39797, type=int)
+    parser.add_argument("--controller", type=int)
+    parser.add_argument("--vpn-package")
     args = parser.parse_args()
     try:
+        package, controller = (None, None) if args.mode == "settings" else android_proxy_settings(args.vpn_package, args.controller)
         serial = adb("-d", "get-serialno")
-        if not serial or serial == "unknown" or not 0 < args.controller < 65536:
-            raise GuardError("请选择唯一已授权的 USB 手机和有效控制端口。")
-        phone = Phone(serial, args.controller)
+        if not serial or serial == "unknown":
+            raise GuardError("请选择唯一已授权的 USB 手机。")
+        phone = Phone(serial, controller, package)
         if args.mode == "settings":
             phone.shell("am", "start", "-a", "android.settings.VPN_SETTINGS")
         elif args.mode == "check":
             for label, ok in phone.protection().items():
                 print(f"{label}：{'是' if ok else '否或无法核验'}")
             phone.route()
-            print("SakuraCat 处于全局模式，已选择固定远程节点。")
+            print("本机控制接口报告当前处于全局模式，已选择固定远程节点。")
         else:
             return asyncio.run(monitor(phone, args.mode == "watch-stop"))
     except (Exception, KeyboardInterrupt) as exc:
-        print(str(exc) if isinstance(exc, GuardError) else "USB 检查未完成，请核实设备和 SakuraCat 控制接口。", file=sys.stderr)
+        print(str(exc) if isinstance(exc, GuardError) else "USB 检查未完成，请核实设备和代理控制接口。", file=sys.stderr)
         return 1
     return 0
 

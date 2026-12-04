@@ -10,7 +10,7 @@ import uuid
 from pathlib import Path
 
 from exit_guard import GuardError
-from phone_guard import adb
+from phone_guard import adb, android_proxy_settings
 
 DIR = "/data/local/tmp/claude-clean-watch"
 CLASS = "org.claudeclean.RouteWatch"
@@ -26,7 +26,7 @@ class Session:
     def shell(self, command, timeout=12):
         result = subprocess.run(["adb", "-s", self.serial, "shell", command], capture_output=True, timeout=timeout)
         if result.returncode:
-            raise GuardError("手机命令未完成，请检查 USB 授权、SakuraCat 和手机守护状态。")
+            raise GuardError("手机命令未完成，请检查 USB 授权、VPN 和手机守护状态。")
         return result.stdout.decode("utf-8", errors="replace").strip()
 
     def install(self):
@@ -67,8 +67,11 @@ class Session:
             if self.status() == "ARMED":
                 return
             raise GuardError("已有守护会话。请查看状态并核实节点。")
+        package, port = android_proxy_settings()
         jar = self.install()
-        probe = self.shell(f"CLASSPATH={jar} app_process /system/bin {CLASS} probe", timeout=35).split()
+        # The settings parser limits the package to Android identifiers and the port to an integer.
+        options = f"{package} {port}"
+        probe = self.shell(f"CLASSPATH={jar} app_process /system/bin {CLASS} probe {options}", timeout=35).split()
         if len(probe) != 2 or not all(re.fullmatch("[a-f0-9]{64}", value) for value in probe):
             raise GuardError("未核实手机的 VPN、固定节点和出口，本次没有启动守护。")
         pins = " ".join(probe)
@@ -78,7 +81,7 @@ class Session:
             raise GuardError("手机节点或出口与此前登记值不同。核实后可停止守护并选择 reset 重新登记。")
         self.shell(f"cd {DIR} || exit 1; rm -f stop || exit 1; umask 077; export CLASSPATH={jar}; "
                    f"setsid nohup app_process /system/bin --nice-name=claude-clean-watch "
-                   f"{CLASS} run </dev/null >{DIR}/watch.log 2>&1 &")
+                   f"{CLASS} run {options} </dev/null >{DIR}/watch.log 2>&1 &")
         until = time.monotonic() + 32
         while time.monotonic() < until:
             state = self.status()

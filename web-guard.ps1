@@ -88,7 +88,7 @@ function Check-Proxy([int]$expectedPort = 0) {
     $ip = [ipaddress]::Parse($Matches[1].Trim('[',']'))
     $port = [int]$Matches[2]
     if ($expectedPort -and ($port -ne $expectedPort -or -not $ip.Equals([ipaddress]::Loopback))) {
-        throw 'Chrome is already open. Fully quit it to start with the checked SakuraCat proxy.'
+        throw 'Chrome is already open. Fully quit it to start with the checked local proxy.'
     }
     $socket = New-Object Net.Sockets.TcpClient $ip.AddressFamily
     try {

@@ -1,6 +1,8 @@
 {
   "proxy": "http://127.0.0.1:7890",
-  "sakuracat_controller_port": null,
+  "proxy_controller_port": null,
+  "android_vpn_package": null,
+  "android_controller_port": null,
   "web_require_verified_ipv4": true,
   "web_require_ipv6": false,
   "relay": "auto",

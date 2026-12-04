@@ -1,14 +1,16 @@
-"""Monitor the explicit SakuraCat path and relay a single native Chrome session."""
+"""Monitor a loopback HTTP proxy for a protected desktop or browser session."""
 # SPDX-License-Identifier: MIT
 import argparse
 import asyncio
 import ctypes
+from ctypes import wintypes
 import http.client
 import ipaddress
 import json
-import socket
 from pathlib import Path
+import socket
 import ssl
+import struct
 import sys
 import time
 
@@ -25,6 +27,39 @@ REMOTE_TYPES = {
 class GuardError(Exception):
     pass
 
+
+class ProxyListeners:
+    def __init__(self, worker_pid, upstream, controller):
+        self.worker_pid = worker_pid
+        self.ports = {upstream} | ({controller} if controller else set())
+        self.tcp_table = ctypes.WinDLL("iphlpapi").GetExtendedTcpTable
+        self.tcp_table.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD), wintypes.BOOL,
+                                   wintypes.DWORD, wintypes.DWORD, wintypes.DWORD]
+        self.tcp_table.restype = wintypes.DWORD
+
+    def check(self):
+        owners = {port: set() for port in self.ports}
+        for family, layout in ((socket.AF_INET, struct.Struct("<I4sI4sII")),
+                               (socket.AF_INET6, struct.Struct("<16sII16sIIII"))):
+            size = wintypes.DWORD()
+            buf = None
+            for _ in range(4):
+                code = self.tcp_table(buf, ctypes.byref(size), False, family, 3, 0)  # OWNER_PID_LISTENER
+                if not code and buf is not None:
+                    break
+                if code != 122:  # ERROR_INSUFFICIENT_BUFFER
+                    raise GuardError("无法核验本机代理监听端口。")
+                buf = ctypes.create_string_buffer(size.value)
+            else:
+                raise GuardError("本机代理监听端口列表持续变化。")
+            count, = struct.unpack_from("<I", buf)
+            for i in range(count):
+                row = layout.unpack_from(buf, 4 + i * layout.size)
+                addr, port, pid = row[1 if family == socket.AF_INET else 0], socket.ntohs(row[2] & 0xffff), row[-1]
+                if port in owners and socket.inet_ntop(family, addr) in ("127.0.0.1", "0.0.0.0", "::", "::ffff:127.0.0.1"):
+                    owners[port].add(pid)
+        if any(found != {self.worker_pid} for found in owners.values()):
+            raise GuardError("本机代理或控制端口已退出或被其他进程接管。")
 
 def check_egress_policy():
     try:
@@ -56,7 +91,7 @@ def read_reply(conn, path, limit):
 
 def selected_route(mode, proxies):
     if mode.lower() != "global":
-        raise GuardError("SakuraCat 已离开全局代理模式。")
+        raise GuardError("控制接口报告客户端已离开全局代理模式。")
     chain = []
     name = "GLOBAL"
     while name and name not in chain and len(chain) < 16:
@@ -78,7 +113,13 @@ def route_at(port):
     def get(path):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
         return json.loads(read_reply(conn, path, 4_000_000))
-    return selected_route(get("/configs")["mode"], get("/proxies")["proxies"])
+    try:
+        mode, proxies = get("/configs")["mode"], get("/proxies")["proxies"]
+        if not isinstance(mode, str) or not isinstance(proxies, dict):
+            raise ValueError("Invalid control response")
+    except (KeyError, TypeError, ValueError, OSError, http.client.HTTPException, GuardError) as error:
+        raise GuardError("无法读取本机控制接口。请检查端口和接口权限，或将 proxy_controller_port 设为 null 使用出口监测。") from error
+    return selected_route(mode, proxies)
 
 
 def verify_flows(controller, upstream, source_ports, selected):
@@ -86,14 +127,14 @@ def verify_flows(controller, upstream, source_ports, selected):
     conn = http.client.HTTPConnection("127.0.0.1", controller, timeout=1)
     flows = json.loads(read_reply(conn, "/connections", 4_000_000))["connections"]
     if not isinstance(flows, list):
-        raise GuardError("无法读取 SakuraCat 活动连接。")
+        raise GuardError("无法从控制接口读取活动连接。")
     for flow in flows:
         meta = flow["metadata"]
         if (meta.get("sourceIP") not in {"127.0.0.1", "::ffff:127.0.0.1"} or
                 str(meta.get("sourcePort")) not in source_ports or str(meta.get("inboundPort")) != str(upstream)):
             continue
         if tuple(reversed(flow.get("chains") or ())) != selected:
-            raise GuardError("SakuraCat 报告此 Chrome 连接的实际路径与登记节点不符。")
+            raise GuardError("代理控制接口报告此 Chrome 连接的实际路径与登记节点不符。")
 
 
 def exit_at(port, host):
@@ -180,8 +221,9 @@ def check_families(ips, ipv6, required):
 
 
 class Gate:
-    def __init__(self, upstream):
+    def __init__(self, upstream, proxy_health=None):
         self.upstream = upstream
+        self.proxy_health = proxy_health
         self.deadlines = {"route": 0.0, "ip": 0.0}
         self.writers = set()
         self.source_ports = set()
@@ -215,6 +257,8 @@ class Gate:
         try:
             if not self.allowed():
                 return
+            if self.proxy_health is not None:
+                self.proxy_health()
             remote, upstream = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", self.upstream), 2)
             writers.append(upstream)
             self.writers.add(upstream)
@@ -225,6 +269,8 @@ class Gate:
             tasks = [asyncio.create_task(self.pump(client, upstream)),
                      asyncio.create_task(self.pump(remote, downstream))]
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        except GuardError as error:
+            self.block(str(error))
         except (OSError, asyncio.TimeoutError):
             pass
         finally:
@@ -257,14 +303,15 @@ async def watch(gate, key, sample, expected, interval, ttl):
         gate.block("无法核实代理路径或出口。")
 
 
-async def run_session(upstream, controller, require_ipv6=False, check_only=False, desktop=None, enroll=False):
+async def run_session(upstream, controller, require_ipv6=False, check_only=False, desktop=None, enroll=False, proxy_health=None):
     if desktop is None:
         check_egress_policy()
-    else:
-        desktop.check_client()
 
     async def route():
-        return await asyncio.wait_for(asyncio.to_thread(route_at, controller), 2.5)
+        if proxy_health is not None:
+            proxy_health()
+        if controller:
+            return await asyncio.wait_for(asyncio.to_thread(route_at, controller), 2.5)
 
     async def ips():
         return await observed_ips(upstream)
@@ -286,10 +333,8 @@ async def run_session(upstream, controller, require_ipv6=False, check_only=False
             print("已测得的出口与本机登记一致。", flush=True)
             return
         await asyncio.to_thread(ask_to_enroll, observed, "Claude 桌面版出口登记")
-        desktop.check_client()
         if await route() != selection or await asyncio.gather(ips(), ipv6()) != [baseline, v6] or await route() != selection:
             raise GuardError("确认期间代理路径或出口已变，未登记地址。")
-        desktop.check_client()
         save_pin(pin, observed)
         print("已在本机登记可信出口。", flush=True)
         return
@@ -313,15 +358,13 @@ async def run_session(upstream, controller, require_ipv6=False, check_only=False
         raise GuardError("确认期间代理路径已变。")
     if desktop is None:
         check_egress_policy()
-    gate = Gate(upstream)
+    gate = Gate(upstream, proxy_health)
 
     async def active_route():
         if desktop is None:
             check_egress_policy()
-        else:
-            desktop.check_client()
         selected = await route()
-        if selected == selection and gate.source_ports:
+        if controller and selected == selection and gate.source_ports:
             ports = gate.source_ports.copy()
             await asyncio.wait_for(asyncio.to_thread(verify_flows, controller, upstream, ports, selection[0]), 1.5)
         return selected
@@ -370,29 +413,33 @@ async def run_session(upstream, controller, require_ipv6=False, check_only=False
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--upstream", required=True, type=int)
-    parser.add_argument("--controller", required=True, type=int)
+    parser.add_argument("--controller", type=int)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--test-desktop-relay", action="store_true")
     mode.add_argument("--enroll-desktop-exit", action="store_true")
     parser.add_argument("--require-ipv6", action="store_true")
     parser.add_argument("--desktop", metavar="APP_DIRECTORY")
-    parser.add_argument("--client-pid", type=int)
-    parser.add_argument("--worker-pid", type=int)
+    parser.add_argument("--worker-pid", required=True, type=int)
     args = parser.parse_args()
     if (args.test_desktop_relay or args.enroll_desktop_exit) and not args.desktop:
         parser.error("This mode requires --desktop")
     try:
+        if args.worker_pid <= 0 or not 0 < args.upstream < 65536 or (
+                args.controller is not None and (not 0 < args.controller < 65536 or args.controller == args.upstream)):
+            raise GuardError("本机代理进程或端口设置无效。")
+        proxy = ProxyListeners(args.worker_pid, args.upstream, args.controller)
+        desktop = None
         if args.desktop:
             from desktop_guard import DesktopSession
-            if not args.client_pid or not args.worker_pid:
-                raise GuardError("桌面版守护缺少已核验的 SakuraCat 进程。")
-            with DesktopSession(ROOT, args.desktop, args.client_pid, args.worker_pid, args.upstream, args.controller,
-                                args.test_desktop_relay) as desktop:
-                asyncio.run(run_session(args.upstream, args.controller, args.require_ipv6, args.check, desktop,
-                                        enroll=args.enroll_desktop_exit))
+            desktop = DesktopSession(ROOT, args.desktop, args.test_desktop_relay)
+            desktop.registered_launcher()
+        if args.controller:
+            print("将核验代理路由和出口。", flush=True)
         else:
-            asyncio.run(run_session(args.upstream, args.controller, args.require_ipv6, args.check))
+            print("只监测代理监听进程和已登记出口。客户端内部切换若未改变检测结果，无法识别。", flush=True)
+        asyncio.run(run_session(args.upstream, args.controller, args.require_ipv6, args.check, desktop,
+                                enroll=args.enroll_desktop_exit, proxy_health=proxy.check))
     except (Exception, KeyboardInterrupt) as exc:
         reason = str(exc) if isinstance(exc, GuardError) else "出口核验未完成或守护程序已停止。"
         if args.check or args.test_desktop_relay or args.enroll_desktop_exit:

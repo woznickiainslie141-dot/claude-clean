@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: MIT
 import asyncio
 import json
+import os
 from pathlib import Path
+import socket
 import sys
 import tempfile
 import unittest
@@ -12,6 +14,19 @@ import exit_guard as guard
 
 
 class DesktopTests(unittest.IsolatedAsyncioTestCase):
+    @unittest.skipUnless(sys.platform == "win32", "checks the Windows listener table")
+    def test_listener_check_without_controller(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            health = guard.ProxyListeners(os.getpid(), port, None)
+            health.check()
+            with self.assertRaises(guard.GuardError):
+                guard.ProxyListeners(os.getpid() + 1, port, None).check()
+        with self.assertRaises(guard.GuardError):
+            health.check()
+
     def test_proxy_and_dns_settings_are_private_to_child(self):
         original = {"HTTP_PROXY": "old", "NO_PROXY": "*", "PRESERVE": "yes"}
         args, child = desktop_guard.launch_options(12345, original)
@@ -84,7 +99,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
 
         async with await asyncio.start_server(echo, "127.0.0.1", 0) as upstream:
             upstream_port = upstream.sockets[0].getsockname()[1]
-            for incident in ("direct", "different IP", "client gone"):
+            for incident, controller in (("direct", 2), ("different IP", None), ("client gone", None)):
                 with self.subTest(incident=incident):
                     changed = asyncio.Event()
 
@@ -127,7 +142,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                         finally:
                             writer.close()
 
-                    desktop = Mock(check_client=health, run=stand_in)
+                    desktop = Mock(run=stand_in)
                     with tempfile.TemporaryDirectory() as folder, patch.object(guard, "ROOT", Path(folder)), \
                          patch.object(guard, "route_at", side_effect=route), patch.object(guard, "observed_ips", ips), \
                          patch.object(guard, "observed_ipv6", AsyncMock(return_value=None)), \
@@ -136,4 +151,4 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
                         state = Path(folder) / "state"
                         state.mkdir()
                         (state / "web-exit.json").write_text(json.dumps(baseline))
-                        await asyncio.wait_for(guard.run_session(upstream_port, 2, desktop=desktop), 6)
+                        await asyncio.wait_for(guard.run_session(upstream_port, controller, desktop=desktop, proxy_health=health), 6)

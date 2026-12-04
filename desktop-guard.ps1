@@ -8,7 +8,7 @@ param(
 )
 $operation = $Mode
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'sakuracat-web.ps1') -Mode Check
+. (Join-Path $PSScriptRoot 'proxy-web.ps1') -Mode Check
 
 function Get-DesktopDirectory {
     $p = @(Get-AppxPackage -Name Claude | Where-Object PackageFamilyName -eq 'Claude_pzs8sxrjxfjjc')
@@ -74,21 +74,16 @@ try {
         throw '缺少 config.json。请将 config.example.json 复制为 config.json，再填写自己的本机代理端口。'
     }
     $cfg = Get-Content -Raw -Encoding UTF8 -LiteralPath $config | ConvertFrom-Json
-    if ([string]$cfg.proxy -notmatch '^http://127\.0\.0\.1:([0-9]{1,5})/?$') { throw '需要 SakuraCat 的本机 HTTP 代理。' }
+    if ([string]$cfg.proxy -notmatch '^http://127\.0\.0\.1:([0-9]{1,5})/?$') {
+        throw '请在 config.json 填写本机 HTTP CONNECT 代理，例如 http://127.0.0.1:7890。'
+    }
     $upstream = [int]$Matches[1]
     if ($upstream -lt 1 -or $upstream -gt 65535 -or -not (Test-ClientReady $upstream)) {
-        throw 'SakuraCat 未就绪，请先打开它并选好全局固定节点。'
+        throw '本机代理未就绪，请先连接自己的代理客户端并核对端口。'
     }
-    $sessionId = (Get-Process -Id $PID).SessionId
-    $clients = @(Get-Process -Name SakuraCat | Where-Object SessionId -eq $sessionId | Sort-Object StartTime)
-    $workers = @(Get-NetTCPConnection -LocalPort $upstream -State Listen |
-        Where-Object LocalAddress -in @('127.0.0.1','0.0.0.0','::','::ffff:127.0.0.1') | Select-Object -ExpandProperty OwningProcess -Unique)
-    if (-not $clients.Count -or $workers.Count -ne 1) { throw 'SakuraCat 进程身份不明确。' }
-    $controller = Resolve-SakuraControllerPort $workers[0] $upstream $cfg
+    $options = @(Get-GuardProxyArgs $upstream $cfg) + @('--desktop', $app)
     $python = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
     if (-not (Test-Path -LiteralPath $python)) { $python = (Get-Command python.exe -ErrorAction Stop).Source }
-    $options = @('--upstream', $upstream, '--controller', $controller, '--desktop', $app,
-                 '--client-pid', $clients[0].Id, '--worker-pid', $workers[0])
     if ($cfg.PSObject.Properties['web_require_ipv6'] -and $cfg.web_require_ipv6 -isnot [bool]) { throw 'IPv6 配置无效。' }
     if ($cfg.web_require_ipv6) { $options += '--require-ipv6' }
     if ($operation -eq 'CheckExit') { $options += '--check' }

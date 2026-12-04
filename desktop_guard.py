@@ -6,7 +6,6 @@ import ctypes
 from ctypes import wintypes
 import os
 from pathlib import Path
-import socket
 import struct
 import uuid
 
@@ -37,7 +36,7 @@ class ProcessEntry(ctypes.Structure):
 
 
 class DesktopSession:
-    def __init__(self, root, app_dir, client_pid, worker_pid, upstream, controller, test_only=False):
+    def __init__(self, root, app_dir, test_only=False):
         self.root = root
         self.app_dir = Path(app_dir)
         self.k = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -55,12 +54,7 @@ class DesktopSession:
         ):
             fn = getattr(self.k, name)
             fn.restype, fn.argtypes = result, args
-        self.client_pid, self.worker_pid = client_pid, worker_pid
-        self.ports = {upstream, controller}
         self.test_only = test_only
-        self.tcp_table = ctypes.WinDLL("iphlpapi").GetExtendedTcpTable
-        self.tcp_table.argtypes = [ctypes.c_void_p, ctypes.POINTER(D), B, D, D, D]
-        self.tcp_table.restype = D
         self.session = D()
         if not self.k.ProcessIdToSessionId(os.getpid(), ctypes.byref(self.session)):
             raise GuardError("无法识别当前 Windows 会话。")
@@ -88,49 +82,6 @@ class DesktopSession:
             return alias
         finally:
             self.k.CloseHandle(handle)
-
-    def __enter__(self):
-        try:
-            self.registered_launcher()
-            self.client = self.k.OpenProcess(0x00100000, False, self.client_pid)
-            if not self.client:
-                raise GuardError("无法持续核验 SakuraCat 客户端。")
-            self.handles.callback(self.k.CloseHandle, self.client)
-            self.check_client()
-            return self
-        except BaseException:
-            self.handles.close()
-            raise
-
-    def __exit__(self, *error):
-        self.handles.close()
-
-    def check_client(self):
-        if self.k.WaitForSingleObject(self.client, 0) != 258:  # WAIT_TIMEOUT = still alive
-            raise GuardError("SakuraCat 客户端已退出。")
-        # The service denies ordinary users OpenProcess. Check its two actual listening sockets instead.
-        owners = {port: set() for port in self.ports}
-        for family, layout in ((socket.AF_INET, struct.Struct("<I4sI4sII")),
-                               (socket.AF_INET6, struct.Struct("<16sII16sIIII"))):
-            size = wintypes.DWORD()
-            buf = None
-            for _ in range(4):
-                code = self.tcp_table(buf, ctypes.byref(size), False, family, 3, 0)  # OWNER_PID_LISTENER
-                if not code and buf is not None:
-                    break
-                if code != 122:  # ERROR_INSUFFICIENT_BUFFER
-                    raise GuardError("无法核验 SakuraCat 监听端口。")
-                buf = ctypes.create_string_buffer(size.value)
-            else:
-                raise GuardError("SakuraCat 监听端口列表持续变化。")
-            count, = struct.unpack_from("<I", buf)
-            for i in range(count):
-                row = layout.unpack_from(buf, 4 + i * layout.size)
-                addr, port, pid = row[1 if family == socket.AF_INET else 0], socket.ntohs(row[2] & 0xffff), row[-1]
-                if port in owners and socket.inet_ntop(family, addr) in ("127.0.0.1", "0.0.0.0", "::", "::ffff:127.0.0.1"):
-                    owners[port].add(pid)
-        if any(found != {self.worker_pid} for found in owners.values()):
-            raise GuardError("SakuraCat 的代理或控制端口已退出或被其他进程接管。")
 
     def desktop_is_running(self):
         snapshot = self.k.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS

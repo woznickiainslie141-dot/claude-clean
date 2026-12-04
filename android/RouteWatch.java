@@ -15,7 +15,9 @@ import java.util.regex.*;
 
 /** On-device session started by the owner's authorized Android debug shell. */
 public final class RouteWatch {
-    static final String TARGET = "com.anthropic.claude", VPN = "com.sakura.app";
+    static final String TARGET = "com.anthropic.claude";
+    static String vpnPackage;
+    static int controllerPort;
     static final Path DIR = Paths.get("/data/local/tmp/claude-clean-watch");
     static final Set<String> REMOTE = new HashSet<>(Arrays.asList("trojan","shadowsocks","shadowsocksr",
             "vmess","vless","wireguard","hysteria","hysteria2","tuic","snell","http","socks5","anytls"));
@@ -58,7 +60,7 @@ public final class RouteWatch {
     }
 
     static JSONObject local(String path) throws Exception {
-        return new JSONObject(get("http://127.0.0.1:39797" + path, 900, 4_000_000));
+        return new JSONObject(get("http://127.0.0.1:" + controllerPort + path, 900, 4_000_000));
     }
 
     static String route() throws Exception {
@@ -89,7 +91,7 @@ public final class RouteWatch {
         user = cmd("am","get-current-user");
         if (!user.matches("[0-9]+") || !cmd("id","-u").equals("2000"))
             throw new IOException("需要本机授权的 Android 调试会话");
-        uid = getUid(TARGET); vpnUid = getUid(VPN);
+        uid = getUid(TARGET); vpnUid = getUid(vpnPackage);
     }
 
     static String tunnel(String id) throws Exception {
@@ -109,7 +111,7 @@ public final class RouteWatch {
                 if (m.find()) owners.add(m.group(1));
             }
         }
-        if (!owners.equals(Collections.singleton(vpnUid))) throw new IOException("SakuraCat VPN 不在运行");
+        if (!owners.equals(Collections.singleton(vpnUid))) throw new IOException("已配置的 VPN 不在运行");
     }
 
     static String exitIp() throws Exception {
@@ -198,7 +200,7 @@ public final class RouteWatch {
                     }
                 } catch (Exception e) {
                     problem = e instanceof IOException && !(e instanceof java.net.SocketException)
-                            && !(e instanceof java.net.SocketTimeoutException) ? e.getMessage() : "无法核验 SakuraCat 或出口";
+                            && !(e instanceof java.net.SocketTimeoutException) ? e.getMessage() : "无法核验 VPN 或出口";
                     if (problem == null) problem = "代理或出口核验失败";
                 }
                 if (problem != null) {
@@ -206,7 +208,7 @@ public final class RouteWatch {
                     verifyAfter = now;
                     lastGood = 0;
                 } else if (fresh && locked) { locked = false; }
-                String message = lastGood == 0 ? "正在手机上核验出口。" : "已在手机上监测 SakuraCat 和 IPv4 出口。";
+                String message = lastGood == 0 ? "正在手机上核验出口。" : "已在手机上监测 VPN 和 IPv4 出口。";
                 if (locked) {
                     try {
                         if (enforce(DEVICE)) action = " 已请求停止运行中的 Claude。";
@@ -248,10 +250,14 @@ public final class RouteWatch {
 
     public static void main(String[] args) throws Exception {
         if (args.length == 1 && args[0].equals("selftest")) { fixture(); return; }
+        if (args.length != 3 || !(args[0].equals("probe") || args[0].equals("run")) ||
+                !args[1].matches("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+"))
+            throw new IOException("需要有效的操作、VPN 软件包名和控制端口");
+        vpnPackage = args[1];
+        controllerPort = Integer.parseInt(args[2]);
+        if (controllerPort < 1 || controllerPort > 65535) throw new IOException("控制端口无效");
         setup();
-        if (args.length == 1 && args[0].equals("probe")) { System.out.println(pin()); return; }
-        if (args.length != 1 || !args[0].equals("run"))
-            throw new IOException("未知操作");
+        if (args[0].equals("probe")) { System.out.println(pin()); return; }
         try (RandomAccessFile lock = new RandomAccessFile(DIR.resolve("lock").toFile(),"rw");
              FileLock held = lock.getChannel().tryLock()) {
             if (held == null) throw new IOException("守护程序已在运行");

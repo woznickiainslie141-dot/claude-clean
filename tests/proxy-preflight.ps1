@@ -1,66 +1,49 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 # SPDX-License-Identifier: MIT
 # Offline. All launch, dialog and firewall actions are recorded in memory.
 $ErrorActionPreference = 'Stop'
-$source = Join-Path (Split-Path -Parent $PSScriptRoot) 'sakuracat-web.ps1'
+$source = Join-Path (Split-Path -Parent $PSScriptRoot) 'proxy-web.ps1'
 $tempDir = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid().ToString()))
 try {
     Copy-Item -LiteralPath $source -Destination $tempDir.FullName
     Copy-Item -LiteralPath (Join-Path (Split-Path -Parent $source) 'web-egress.ps1') -Destination $tempDir.FullName
     $config = Join-Path $tempDir 'config.json'
     Set-Content -LiteralPath $config -Value '{"proxy":"http://127.0.0.1:7890","web_require_verified_ipv4":false}'
-    . (Join-Path $tempDir 'sakuracat-web.ps1')
+    . (Join-Path $tempDir 'proxy-web.ps1')
 
     function Test-ListenerOwnership {
         $listener = [Net.Sockets.TcpListener]::new([ipaddress]::Loopback,0)
         $listener.Start()
         try {
             $testPort = $listener.LocalEndpoint.Port
-            function Get-NetTCPConnection { [pscustomobject]@{LocalAddress='127.0.0.1'; OwningProcess=98} }
-            function Get-CimInstance($className) {
-                if ($className -eq 'Win32_Service') { return [pscustomobject]@{State='Running'; ProcessId=97} }
-                return [pscustomobject]@{Name=$worker; ProcessId=98; ParentProcessId=$parent}
+            if ((Get-ProxyListenerOwner $testPort) -ne $PID -or -not (Test-ClientReady $testPort)) {
+                throw 'Expected an ordinary loopback listener to be detected.'
             }
-            $worker = 'com.vortex.helper.exe'
-            $parent = 97
-            if (-not (Test-SakuraListener $testPort)) { throw 'Expected local SakuraCat worker to pass.' }
-            $parent = 99
-            if (Test-SakuraListener $testPort) { throw 'Accepted a worker from another service.' }
-            $parent = 97
-            $worker = 'other.exe'
-            if (Test-SakuraListener $testPort) { throw 'Accepted another executable listening on the proxy port.' }
         } finally { $listener.Stop() }
+        if (Test-ClientReady $testPort) { throw 'Stopped listener reported healthy.' }
     }
     Test-ListenerOwnership
 
     function Test-ControllerSelection {
         function Get-NetTCPConnection {
-            param($State,$OwningProcess)
-            if ($OwningProcess -ne 98) { throw 'Unexpected worker.' }
-            [pscustomobject]@{LocalAddress='127.0.0.1'; LocalPort=7890}
-            [pscustomobject]@{LocalAddress='0.0.0.0'; LocalPort=8500}
-            [pscustomobject]@{LocalAddress='127.0.0.1'; LocalPort=9100}
-            if ($multiple) { [pscustomobject]@{LocalAddress='127.0.0.1'; LocalPort=9200} }
-        }
-        $multiple = $false
-        $empty = [pscustomobject]@{}
-        if ((Resolve-SakuraControllerPort 98 7890 $empty) -ne 9100) { throw 'Single controller not selected.' }
-        $multiple = $true
-        $cases = @(
-            @{config=$empty; accepts=$false},
-            @{config=[pscustomobject]@{sakuracat_controller_port=9200}; accepts=$true},
-            @{config=[pscustomobject]@{sakuracat_controller_port=7890}; accepts=$false},
-            @{config=[pscustomobject]@{sakuracat_controller_port=8500}; accepts=$false},
-            @{config=[pscustomobject]@{sakuracat_controller_port='9200'}; accepts=$false}
-        )
-        foreach ($case in $cases) {
-            $result = $null
-            try { $result = Resolve-SakuraControllerPort 98 7890 $case.config } catch {}
-            if (($case.accepts -and $result -ne 9200) -or (-not $case.accepts -and $null -ne $result)) {
-                throw 'Wrong controller selection result.'
+            param($State,$LocalPort)
+            switch ($LocalPort) {
+                7890 { [pscustomobject]@{LocalAddress='127.0.0.1'; OwningProcess=98} }
+                8500 { [pscustomobject]@{LocalAddress='0.0.0.0'; OwningProcess=98} }
+                9100 { [pscustomobject]@{LocalAddress='127.0.0.1'; OwningProcess=99} }
+                9200 { [pscustomobject]@{LocalAddress='127.0.0.1'; OwningProcess=98} }
             }
         }
-        Write-Host 'Automatic and configured controller selection OK'
+        $plain = @(Get-GuardProxyArgs 7890 ([pscustomobject]@{}))
+        if (($plain -join ' ') -ne '--upstream 7890 --worker-pid 98') { throw 'Generic proxy should need no controller.' }
+        $advanced = @(Get-GuardProxyArgs 7890 ([pscustomobject]@{proxy_controller_port=9200}))
+        if (($advanced -join ' ') -ne '--upstream 7890 --worker-pid 98 --controller 9200') { throw 'Configured controller ignored.' }
+        foreach ($bad in @(7890,8500,9100,'9200')) {
+            $failed = $false
+            try { $null = Get-GuardProxyArgs 7890 ([pscustomobject]@{proxy_controller_port=$bad}) } catch { $failed = $true }
+            if (-not $failed) { throw 'Invalid controller accepted.' }
+        }
+        Write-Host 'Generic proxy and explicitly configured controller OK'
     }
     Test-ControllerSelection
 
@@ -93,7 +76,6 @@ try {
     Test-ExistingBrowser
 
     function Assert-OrdinarySession {}
-    function Test-ClientRunning { return $script:running }
     function Test-ClientReady([int]$port) {
         if ($port -ne 7890) { throw 'Unexpected proxy port.' }
         if ($script:readiness.Count) { $script:ready = $script:readiness.Dequeue() }
@@ -101,8 +83,6 @@ try {
     }
     function Get-ExistingGuard { return $script:installed }
     function Start-ExitGuard([int]$port) { $script:events.Add("exit-guard$port") }
-    function Get-ClientPath { return 'C:\Fixture\SakuraCat.exe' }
-    function Start-Process { $script:events.Add('start-client'); $script:running = $true }
     function Confirm-WebAction($message) {
         if (-not $script:answers.Count) { throw 'Unexpected dialog.' }
         $script:events.Add('ask')
@@ -114,10 +94,9 @@ try {
         if ($Mode -eq 'Status' -and $script:badRule) { throw 'Invalid firewall rule.' }
     }
 
-    function Test-LaunchCase($label,$runningAtStart,$guardAtStart,[bool[]]$responses,
+    function Test-LaunchCase($label,$guardAtStart,[bool[]]$responses,
             [bool[]]$samples,$badRule,$errorPattern,$expected,$launchMode = 'Open') {
         $Mode = $launchMode
-        $script:running = $runningAtStart
         $script:installed = $guardAtStart
         $script:badRule = $badRule
         $script:ready = $false
@@ -134,22 +113,21 @@ try {
         }
         Write-Host "$label OK"
     }
-    Test-LaunchCase 'Decline client' $false $false @($false) @() $false '*SakuraCat*' 'ask'
-    Test-LaunchCase 'Start missing client and install guard' $false $false @($true,$true) @($false,$true,$true) $false '' 'ask,start-client,ask,guard-On,guard-Status,exit-guard7890'
-    Test-LaunchCase 'Decline guard' $true $false @($false) @($true) $false '' 'ask'
-    Test-LaunchCase 'Altered guard' $true $true @() @($true) $true '*Invalid firewall*' 'guard-Status'
-    Test-LaunchCase 'Proxy drops before launch' $true $true @() @($true,$false) $false '*SakuraCat*' 'guard-Status'
-    Test-LaunchCase 'Healthy launch without dialog' $true $true @() @($true) $false '' 'guard-Status,exit-guard7890'
-    Test-LaunchCase 'Client check before elevation' $true $false @() @($true) $false '' '' 'ClientOnly'
-    Test-LaunchCase 'Local proxy stays unavailable' $true $true @() @($false) $false '*7890*' ''
+    Test-LaunchCase 'Missing client' $false @() @($false) $false '*7890*' ''
+    Test-LaunchCase 'Install guard and launch' $false @($true) @($true,$true) $false '' 'ask,guard-On,guard-Status,exit-guard7890'
+    Test-LaunchCase 'Decline guard' $false @($false) @($true) $false '' 'ask'
+    Test-LaunchCase 'Altered guard' $true @() @($true) $true '*Invalid firewall*' 'guard-Status'
+    Test-LaunchCase 'Proxy drops before launch' $true @() @($true,$false) $false '*代理已停止*' 'guard-Status'
+    Test-LaunchCase 'Healthy launch without dialog' $true @() @($true) $false '' 'guard-Status,exit-guard7890'
+    Test-LaunchCase 'Client check before elevation' $false @() @($true) $false '' '' 'ClientOnly'
     foreach ($inputJson in @('{"web_require_verified_ipv4":true}','{}','{"web_require_verified_ipv4":"false"}','[]','{')) {
         Set-Content -LiteralPath $config -Value $inputJson
         foreach ($entry in 'Open','ClientOnly','CheckExit') {
-            Test-LaunchCase "Unverified egress $entry" $true $true @() @() $false '*Chrome*' '' $entry
+            Test-LaunchCase "Unverified egress $entry" $true @() @() $false '*Chrome*' '' $entry
         }
     }
     Remove-Item -LiteralPath $config
-    Test-LaunchCase 'Missing config stops launch' $true $true @() @() $false '*Chrome*' ''
+    Test-LaunchCase 'Missing config stops launch' $true @() @() $false '*Chrome*' ''
 
     # Exercise the actual low-level entry points, replacing the modal UI in this fixture.
     Copy-Item -LiteralPath (Join-Path (Split-Path -Parent $source) 'web-guard.ps1') -Destination $tempDir.FullName
@@ -170,7 +148,7 @@ function Assert-WebEgressPolicy([switch]$ShowWarning) {
     }
     Write-Host 'Basic and monitored browser entry points request warning before launch OK'
 } finally {
-    foreach ($name in 'config.json','sakuracat-web.ps1','web-egress.ps1','web-guard.ps1') {
+    foreach ($name in 'config.json','proxy-web.ps1','web-egress.ps1','web-guard.ps1') {
         $file = Join-Path $tempDir $name
         if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file }
     }
